@@ -6,6 +6,7 @@ import pandas as pd
 from src.services.auth import Authentication
 from src.ui.customer_page import customer_review_page
 from src.ui.reviews_page import reviews_page
+from src.ui.business_dashboard import business_dashboard
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +216,10 @@ def authentication_page():
 def dashboard():
 
     user = st.session_state.user
+    if not user or not isinstance(user[0], dict):
+        st.session_state.clear()
+        st.rerun()
+    is_client = user[0].get("role") == "client"
 
     with st.sidebar:
 
@@ -227,12 +232,8 @@ def dashboard():
 
         menu = st.radio(
             "Navigation",
-            [
-                "Dashboard",
-                "Outlets",
-                "Reviews",
-                "Complaints",
-                "Reports"
+            ["Dashboard"] if is_client else [
+                "Dashboard", "Outlets", "Reviews", "Complaints", "Reports"
             ]
         )
 
@@ -245,6 +246,10 @@ def dashboard():
 
             st.session_state.clear()
             st.rerun()
+
+    if is_client:
+        business_dashboard(user[0])
+        return
 
     st.title(menu)
 

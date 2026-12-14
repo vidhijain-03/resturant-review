@@ -140,6 +140,16 @@ class MySQLHelper:
             self._logger.exception(f"Unexpected error executing query: {str(e)}")
             return False
 
+    def execute_query_affected(
+        self, query: str, params: Optional[tuple] = None
+    ) -> int:
+        """Return actual affected rows; raise on database failure."""
+        with self._get_cursor() as cursor:
+            cursor.execute(query, params) if params is not None else cursor.execute(query)
+            affected = cursor.rowcount
+            self._connection.commit()
+            return affected
+
     def execute_query_get_id(
             self, query: str, params: Optional[tuple] = None
         ) -> bool | str:

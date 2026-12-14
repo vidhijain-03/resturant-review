@@ -1,11 +1,25 @@
+"""Collect reviews, generate structured intelligence and persist responses."""
+import json
+import logging
+import os
+import re
+from uuid import uuid4
+
+from pydantic import ValidationError
 from src.infrastructure.db.MysqlHelper import MySQLHelper
 from src.config.ConfigHelper import ConfigHelper
-from src.services.ai_response import AIResponse, SENSITIVE
-from uuid import uuid4
-import logging
-
+from src.prompt.prompt import ReviewResponsePrompt
+from src.services.ai_response import GeminiClient
+from src.schemas.review_schema import ReviewAnalysisOutput
 
 logger = logging.getLogger(__name__)
+ANALYSIS_VERSION = "v1.0"
+SENSITIVE = re.compile(
+    r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:\d[\s().+-]*){7,}|"
+    r"\b(?:allerg\w*|hospital\w*|poison\w*|injur\w*|assault\w*|"
+    r"harass\w*|discriminat\w*|lawsuit|fraud|medical|patient|"
+    r"refund|password|credit card|phone number|address)\b", re.I
+)
 
 
 class CustomerReview:
@@ -13,7 +27,9 @@ class CustomerReview:
     def __init__(self):
         self.config = ConfigHelper().config
         self.sql = MySQLHelper(logger, self.config)
-        self.ai = AIResponse(self.config)
+        self.prompt = ReviewResponsePrompt()
+        self.ai = GeminiClient(self.config)
+
 
     def get_active_clients(self):
         """
@@ -114,6 +130,106 @@ class CustomerReview:
             )
             raise
 
+    def generate_review_analysis(self, business_type, rating, review_text,
+                                 company_name="", outlet_name="") -> ReviewAnalysisOutput | None:
+        """One Gemini call for both reply and structured intelligence."""
+        if str(business_type or "").strip().lower() != "restaurant":
+            return None
+        if type(rating) is not int or not 1 <= rating <= 5:
+            return None
+        if not isinstance(review_text, str) or SENSITIVE.search(review_text):
+            return None
+        try:
+            prompt = self.prompt.generate_prompt(
+                business_type=business_type, rating=rating, review_text=review_text,
+                company_name=company_name, outlet_name=outlet_name,
+            )
+            raw = self.ai.generate_json(
+                system=prompt["system"], user=prompt["user"],
+                response_schema=ReviewAnalysisOutput, temperature=0.1,
+                max_tokens=2048, timeout_ms=30000,
+            )
+            if raw is None:
+                return None
+            analysis = ReviewAnalysisOutput.model_validate(raw)
+            if (SENSITIVE.search(analysis.reply)
+                    or re.search(r"https?://|www\.|[<>]", analysis.reply, re.I)):
+                logger.warning("Generated reply failed safety validation.")
+                return None
+            return analysis
+        except ValidationError as exc:
+            logger.warning("Review schema validation failed: %s errors", exc.error_count())
+        except Exception as exc:
+            logger.warning("Review analysis failed: %s", type(exc).__name__)
+        return None
+
+    @staticmethod
+    def can_auto_publish(analysis: ReviewAnalysisOutput, rating: int) -> bool:
+        """Initial eligibility, not a replacement for moderation."""
+        return (
+            os.getenv("AUTO_PUBLISH_POSITIVE", "false").strip().lower() == "true"
+            and rating >= 4 and analysis.sentiment == "positive"
+            and analysis.severity == "low" and analysis.risk_score <= 25
+            and not analysis.risk_flags
+            and not any(t.sentiment == "negative" for t in analysis.topics)
+        )
+
+    def save_review_analysis(self, outlet_id, external_review_id,
+                             analysis: ReviewAnalysisOutput, auto_publish: bool) -> bool:
+        """Atomically save the reply and analysis for a newly inserted review."""
+        data = analysis.model_dump(mode="json")
+        query = """
+            UPDATE reviews
+            SET
+                response_draft = %s,
+                published_response = %s,
+                response_status = 'responded',
+                sentiment = %s,
+                topics = %s,
+                severity = %s,
+                risk_flags = %s,
+                risk_score = %s,
+                analysis_status = 'completed',
+                analysis_version = %s,
+                analyzed_at = NOW(),
+                responded_at = NOW()
+            WHERE outlet_id = %s
+                AND platform = 'Direct'
+                AND external_review_id = %s
+                AND response_status = 'pending'
+                AND analysis_status = 'pending'
+        """
+
+        params = (
+            analysis.reply,
+            analysis.reply,
+            analysis.sentiment,
+            json.dumps(data["topics"], ensure_ascii=False),
+            analysis.severity,
+            json.dumps(data["risk_flags"], ensure_ascii=False),
+            analysis.risk_score,
+            ANALYSIS_VERSION,
+            outlet_id,
+            external_review_id
+        )
+
+
+        return self.sql.execute_query_affected(query, params) == 1
+
+    def update_analysis_status(self, outlet_id, external_review_id, status) -> bool:
+        """Record a skipped or failed analysis without overwriting completed data."""
+        if status not in {"skipped", "failed"}:
+            raise ValueError("Invalid analysis status.")
+        try:
+            return self.sql.execute_query_affected("""
+                UPDATE reviews SET analysis_status = %s
+                WHERE outlet_id = %s AND platform = 'Direct'
+                    AND external_review_id = %s AND analysis_status = 'pending'
+            """, (status, outlet_id, external_review_id)) == 1
+        except Exception as exc:
+            logger.warning("Analysis status update failed: %s", type(exc).__name__)
+            return False
+
     def submit_review(
         self,
         outlet_id,
@@ -141,6 +257,10 @@ class CustomerReview:
             return False, "Please select a valid rating."
 
         # Clean customer inputs
+        if reviewer_name is not None and not isinstance(reviewer_name, str):
+            return False, "Invalid reviewer name."
+        if review_text is not None and not isinstance(review_text, str):
+            return False, "Invalid review text."
         reviewer_name = (reviewer_name or "").strip()
         review_text = (review_text or "").strip()
 
@@ -197,9 +317,8 @@ class CustomerReview:
             )
 
             
-            affected = self.sql.execute_query(
-                query,
-                params=params
+            affected = self.sql.execute_query_affected(
+                query, params=params
             )
 
             if affected == 0:
@@ -227,35 +346,40 @@ class CustomerReview:
             "response_status": "pending",
             "reply": None,
             "is_public": is_public,
+            "analysis_status": "pending",
         }
         try:
-            reply, auto_publish = self.ai.generate(
-                outlet.get("business_type"), rating, review_text
-            )
-            if reply:
-                if auto_publish:
-                    update = """
-                        UPDATE reviews
-                        SET response_draft = %s, published_response = %s,
-                            response_status = 'responded', responded_at = NOW()
-                        WHERE outlet_id = %s AND platform = 'Direct'
-                            AND external_review_id = %s AND response_status = 'pending'
-                    """
-                    args = (reply, reply, outlet_id, external_review_id)
-                else:
-                    update = """
-                        UPDATE reviews SET response_draft = %s, response_status = 'responded', published_response = %s
-                        WHERE outlet_id = %s AND platform = 'Direct'
-                            AND external_review_id = %s
-                    """
-                    args = (reply,reply, outlet_id, external_review_id)
-                self.sql.execute_query(update, args)
-                result["response_status"] = "responded" if auto_publish else "draft"
-                if auto_publish:
-                    result["reply"] = reply
-        except Exception:
-            logger.warning("Response generation/storage failed for outlet_id=%s", outlet_id)
+            business_type = str(outlet.get("business_type") or "").strip().lower()
+            if business_type != "restaurant" or SENSITIVE.search(review_text):
+                if self.update_analysis_status(outlet_id, external_review_id, "skipped"):
+                    result["analysis_status"] = "skipped"
+                return True, result
 
+            analysis = self.generate_review_analysis(
+                business_type, rating, review_text,
+                company_name=outlet.get("company_name") or "",
+                outlet_name=outlet.get("outlet_name") or "",
+            )
+            if analysis is None:
+                if self.update_analysis_status(outlet_id, external_review_id, "failed"):
+                    result["analysis_status"] = "failed"
+                return True, result
+
+            auto_publish = self.can_auto_publish(analysis, rating)
+            if not self.save_review_analysis(outlet_id, external_review_id, analysis, auto_publish):
+                logger.warning("Review analysis update affected no unique row for outlet_id=%s", outlet_id)
+                if self.update_analysis_status(outlet_id, external_review_id, "failed"):
+                    result["analysis_status"] = "failed"
+                return True, result
+
+            result["analysis_status"] = "completed"
+            result["response_status"] = "responded" if auto_publish else "draft"
+            if auto_publish:
+                result["reply"] = analysis.reply
+        except Exception as exc:
+            logger.warning("Review processing failed for outlet_id=%s: %s", outlet_id, type(exc).__name__)
+            if self.update_analysis_status(outlet_id, external_review_id, "failed"):
+                result["analysis_status"] = "failed"
         return True, result
 
     def get_public_reviews(self, outlet_id):
@@ -282,22 +406,28 @@ class CustomerReview:
         return rows
 
     def get_reviews(self, user):
-        """Return tenant-scoped reviews. Global access is explicitly role-gated."""
+        """Return tenant-scoped reviews after revalidating the authenticated user."""
         role = str(user.get("role") or "").lower()
         client_id = user.get("client_id")
+        uid = user.get("user_id")
+        if type(uid) is not int or uid <= 0:
+            raise PermissionError("Review access is not permitted.")
         if role == "client" and client_id is not None:
-            scope, params = "AND c.id = %s", (int(client_id),)
+            scope, params = "AND c.id = %s AND u.client_id = c.id", (uid, role, int(client_id))
         elif role in {"admin", "operator"} and client_id is None:
-            scope, params = "", ()
+            scope, params = "AND u.client_id IS NULL", (uid, role)
         else:
             raise PermissionError("Review access is not permitted.")
         query = """
             SELECT r.id, r.platform, r.reviewer_name, r.rating, r.review_text,
-                    r.reviewed_at, r.response_status, r.response_draft,
-                    r.published_response, o.outlet_name, c.company_name
+                   r.reviewed_at, r.sentiment, r.sentiment, r.topics,
+                   r.severity, r.risk_flags, r.risk_score, r.analysis_status,
+                   r.analysis_version, r.analyzed_at, r.response_status,
+                   r.response_draft, r.published_response, o.outlet_name, c.company_name
             FROM reviews r
             JOIN outlets o ON o.id = r.outlet_id
             JOIN clients c ON c.id = o.client_id
+            JOIN users u ON u.id = %s AND u.role = %s AND u.is_active = TRUE
             WHERE o.is_active = TRUE AND c.is_active = TRUE
         """ + scope + " ORDER BY r.reviewed_at DESC, r.id DESC LIMIT 100"
         rows = self.sql.fetch_query(query, params=params)
