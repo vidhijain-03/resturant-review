@@ -5,6 +5,7 @@ import logging
 import pandas as pd
 from src.services.auth import Authentication
 from src.ui.customer_page import customer_review_page
+from src.ui.reviews_page import reviews_page
 
 logger = logging.getLogger(__name__)
 
@@ -20,13 +21,6 @@ st.set_page_config(
 if is_customer_link:
     customer_review_page()
     st.stop()  
-
-st.set_page_config(
-    page_title="Reputation OS",
-    page_icon="🛡️",
-    layout="wide",
-    initial_sidebar_state="collapsed"
-)
 
 auth = Authentication()
 
@@ -63,7 +57,7 @@ def login_page():
 
         submit = st.form_submit_button(
             "Login",
-            use_container_width=True,
+            width="stretch",
             type="primary"
         )
 
@@ -128,14 +122,14 @@ def register_page():
         outlets_df = st.data_editor(
             pd.DataFrame([{"Outlet Name": "", "City": "", "Address": ""}]),
             num_rows="dynamic",
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             key="register_outlets",
         )
 
         submit = st.form_submit_button(
             "Register",
-            use_container_width=True,
+            width="stretch",
             type="primary"
         )
 
@@ -246,7 +240,7 @@ def dashboard():
 
         if st.button(
             "Logout",
-            use_container_width=True
+            width="stretch"
         ):
 
             st.session_state.clear()
@@ -276,6 +270,9 @@ def dashboard():
             "Dashboard metrics will be connected "
             "in the next module."
         )
+
+    elif menu == "Reviews":
+        reviews_page(user[0])
 
     else:
 
