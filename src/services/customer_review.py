@@ -244,11 +244,11 @@ class CustomerReview:
                     args = (reply, reply, outlet_id, external_review_id)
                 else:
                     update = """
-                        UPDATE reviews SET response_draft = %s, response_status = 'draft'
+                        UPDATE reviews SET response_draft = %s, response_status = 'responded', published_response = %s
                         WHERE outlet_id = %s AND platform = 'Direct'
-                            AND external_review_id = %s AND response_status = 'pending'
+                            AND external_review_id = %s
                     """
-                    args = (reply, outlet_id, external_review_id)
+                    args = (reply,reply, outlet_id, external_review_id)
                 self.sql.execute_query(update, args)
                 result["response_status"] = "responded" if auto_publish else "draft"
                 if auto_publish:
